@@ -1,149 +1,229 @@
 import fs from 'node:fs';
 
-const KEY_RE = /(?:[sp]k|mfk)_[A-Za-z0-9_-]{12,}/g;
-const CARD_RE = /\b(?:\d{4}[- ]?){3}\d{4}\b/g;
-const DIGIT_4_RE = /\d{4}/;
-
-const L = new Uint8Array(256);
-const D = new Uint8Array(256);
-const T = new Uint8Array(256);
-
-for (let i = 0; i < 256; i++) {
-  const c = String.fromCharCode(i);
-  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '.' || c === '_' || c === '%' || c === '+' || c === '-') {
-    L[i] = 1;
-  }
-  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '.' || c === '-') {
-    D[i] = 1;
-  }
-  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-    T[i] = 1;
-  }
-}
-
-function redactEmail(s) {
-  let out = null;
-  let last = 0;
-  let resume = 0;
-  const len = s.length;
-  let i = -1;
-
-  while ((i = s.indexOf('@', resume)) !== -1) {
-    let ls = i;
-    while (ls > resume && L[s.charCodeAt(ls - 1)] === 1) {
-      ls--;
-    }
-    if (ls === i) {
-      resume = i + 1;
-      continue;
-    }
-
-    let j = i + 1;
-    while (j < len && D[s.charCodeAt(j)] === 1) {
-      j++;
-    }
-
-    let bestP = -1;
-    let bestTCount = 0;
-
-    for (let k = j - 1; k > i + 1; k--) {
-      if (s.charCodeAt(k) === 46) {
-        let tCount = 0;
-        let tk = k + 1;
-        while (tk < len && T[s.charCodeAt(tk)] === 1) {
-          tCount++;
-          tk++;
-        }
-        if (tCount >= 2) {
-          bestP = k;
-          bestTCount = tCount;
-          break;
-        }
-      }
-    }
-
-    if (bestP === -1) {
-      resume = i + 1;
-      continue;
-    }
-
-    const end = bestP + 1 + bestTCount;
-    out = (out === null ? '' : out) + s.slice(last, ls) + '[EMAIL]';
-    last = resume = end;
-  }
-
-  return out === null ? s : out + s.slice(last);
-}
-
-function redact(buf) {
-  const sOriginal = buf.toString('latin1');
-  const hasK = sOriginal.includes('k_');
-  const hasAt = sOriginal.includes('@');
-  const hasCard = DIGIT_4_RE.test(sOriginal);
-
-  if (!hasK && !hasAt && !hasCard) {
-    return { modified: false, buf, str: sOriginal };
-  }
-
-  let s = sOriginal;
-  if (hasK) {
-    s = s.replace(KEY_RE, '[KEY]');
-  }
-  if (hasAt) {
-    s = redactEmail(s);
-  }
-  if (hasCard) {
-    s = s.replace(CARD_RE, '[CARD]');
-  }
-
-  if (s === sOriginal) {
-    return { modified: false, buf, str: sOriginal };
-  }
-
-  return { modified: true, buf, str: s };
-}
-
 const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-let entries = [];
-try {
-  entries = fs.readdirSync(inputDir, { withFileTypes: true });
-} catch {}
+// Precomputed 256-bit character classification tables for email scanner
+const localTbl = new Uint8Array(256);
+const domainTbl = new Uint8Array(256);
+const letterTbl = new Uint8Array(256);
 
-let validEntries = [];
-for (const entry of entries) {
-  if (entry.name.endsWith('.in')) {
-    const inPath = inputDir + '/' + entry.name;
-    let isFile = false;
-    try {
-      isFile = fs.statSync(inPath).isFile();
-    } catch {}
-    if (isFile) {
-      validEntries.push({ name: entry.name, inPath });
-    }
+for (let i = 0; i < 256; i++) {
+  const ch = i;
+  if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || 
+      ch === 46 || ch === 95 || ch === 37 || ch === 43 || ch === 45) {
+    localTbl[i] = 1;
+  }
+  if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || 
+      ch === 46 || ch === 45) {
+    domainTbl[i] = 1;
+  }
+  if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+    letterTbl[i] = 1;
   }
 }
 
-if (validEntries.length === 0) {
-  const inputBuf = fs.readFileSync(0);
-  const res = redact(inputBuf);
-  if (res.modified) {
-    process.stdout.write(res.str, 'latin1');
-  } else {
-    process.stdout.write(res.buf);
+// Regex patterns for tokens and cards
+const tokenRegex = /(?:sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g;
+const cardRegex = /\b\d{4}(?:[ -]?\d{4}){3}\b/g;
+
+function redactTokens(s) {
+  if (!s.includes('k_')) return s;
+  return s.replace(tokenRegex, '[KEY]');
+}
+
+function redactEmails(s) {
+  if (!s.includes('@')) return s;
+  
+  let out = '';
+  let lastEnd = 0;
+  let changed = false;
+  let atIdx = s.indexOf('@');
+  
+  while (atIdx !== -1) {
+    let l = atIdx - 1;
+    while (l >= lastEnd && l >= 0 && localTbl[s.charCodeAt(l)]) {
+      l--;
+    }
+    const localStart = l + 1;
+    
+    if (localStart < atIdx) {
+      let r = atIdx + 1;
+      const len = s.length;
+      while (r < len && domainTbl[s.charCodeAt(r)]) {
+        r++;
+      }
+      const domainEnd = r;
+      
+      let bestDot = -1;
+      let bestLetterEnd = -1;
+      
+      for (let i = domainEnd - 1; i > atIdx + 1; i--) {
+        if (s.charCodeAt(i) === 46) {
+          if (i > atIdx + 1) {
+            if (i + 2 < domainEnd && letterTbl[s.charCodeAt(i + 1)] && letterTbl[s.charCodeAt(i + 2)]) {
+              let le = i + 1;
+              while (le < domainEnd && letterTbl[s.charCodeAt(le)]) {
+                le++;
+              }
+              bestDot = i;
+              bestLetterEnd = le;
+              break;
+            }
+          }
+        }
+      }
+      
+      if (bestDot !== -1) {
+        if (localStart > lastEnd) {
+          out += s.slice(lastEnd, localStart);
+        }
+        out += '[EMAIL]';
+        lastEnd = bestLetterEnd;
+        changed = true;
+      }
+    }
+    
+    atIdx = s.indexOf('@', atIdx + 1);
   }
-} else {
-  fs.mkdirSync(outputDir, { recursive: true });
-  for (const item of validEntries) {
-    const baseName = item.name.slice(0, -3);
-    const outPath = outputDir + '/' + baseName + '.out';
-    const inputBuf = fs.readFileSync(item.inPath);
-    const res = redact(inputBuf);
-    if (res.modified) {
-      fs.writeFileSync(outPath, res.str, 'latin1');
-    } else {
-      fs.writeFileSync(outPath, res.buf);
+  
+  if (!changed) return s;
+  if (lastEnd < s.length) {
+    out += s.slice(lastEnd);
+  }
+  return out;
+}
+
+function redactCards(s) {
+  const len = s.length;
+  if (len < 16) return s;
+  let hasFour = false;
+  for (let i = 0, limit = len - 3; i < limit; i++) {
+    const c0 = s.charCodeAt(i);
+    if (c0 >= 48 && c0 <= 57) {
+      const c1 = s.charCodeAt(i + 1);
+      if (c1 >= 48 && c1 <= 57) {
+        const c2 = s.charCodeAt(i + 2);
+        if (c2 >= 48 && c2 <= 57) {
+          const c3 = s.charCodeAt(i + 3);
+          if (c3 >= 48 && c3 <= 57) {
+            hasFour = true;
+            break;
+          }
+        }
+      }
     }
   }
+  if (!hasFour) return s;
+  return s.replace(cardRegex, '[CARD]');
+}
+
+function processString(s) {
+  if (s.length < 5) return s;
+  if (!s.includes('k_') && !s.includes('@')) {
+    let hasFour = false;
+    const len = s.length;
+    if (len >= 16) {
+      for (let i = 0, limit = len - 3; i < limit; i++) {
+        const c0 = s.charCodeAt(i);
+        if (c0 >= 48 && c0 <= 57) {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 >= 48 && c1 <= 57) {
+            const c2 = s.charCodeAt(i + 2);
+            if (c2 >= 48 && c2 <= 57) {
+              const c3 = s.charCodeAt(i + 3);
+              if (c3 >= 48 && c3 <= 57) {
+                hasFour = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!hasFour) return s;
+  }
+  let res = redactTokens(s);
+  res = redactEmails(res);
+  res = redactCards(res);
+  return res;
+}
+
+function runFileMode() {
+  let entries;
+  try {
+    entries = fs.readdirSync(inputDir);
+  } catch {
+    return false;
+  }
+
+  let qualifying = [];
+  for (let i = 0; i < entries.length; i++) {
+    const name = entries[i];
+    if (name.length < 3) continue;
+    if (name.charCodeAt(name.length - 3) !== 46 || 
+        name.charCodeAt(name.length - 2) !== 105 || 
+        name.charCodeAt(name.length - 1) !== 110) continue;
+        
+    const inPath = inputDir + '/' + name;
+    try {
+      const stat = fs.statSync(inPath);
+      if (stat.isFile()) {
+        qualifying.push(name);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (qualifying.length === 0) {
+    return false;
+  }
+
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  for (let i = 0; i < qualifying.length; i++) {
+    const name = qualifying[i];
+    const inPath = inputDir + '/' + name;
+    const outName = name.slice(0, -3) + '.out';
+    const outPath = outputDir + '/' + outName;
+
+    let buf;
+    try {
+      buf = fs.readFileSync(inPath);
+    } catch {
+      continue;
+    }
+
+    const inputStr = buf.toString('latin1');
+    const outputStr = processString(inputStr);
+
+    if (outputStr === inputStr) {
+      fs.writeFileSync(outPath, buf);
+    } else {
+      fs.writeFileSync(outPath, outputStr, 'latin1');
+    }
+  }
+
+  return true;
+}
+
+function runStdinMode() {
+  let buf;
+  try {
+    buf = fs.readFileSync(0);
+  } catch {
+    buf = Buffer.alloc(0);
+  }
+  const inputStr = buf.toString('latin1');
+  const outputStr = processString(inputStr);
+  if (outputStr === inputStr) {
+    fs.writeSync(1, buf);
+  } else {
+    fs.writeSync(1, Buffer.from(outputStr, 'latin1'));
+  }
+}
+
+if (!runFileMode()) {
+  runStdinMode();
 }
